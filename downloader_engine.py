@@ -1,23 +1,39 @@
-from services.youtube_service import resolve_youtube, check_youtube_apify_status
-from services.instagram_service import resolve_instagram
+"""Central facade for media inspection and asynchronous downloads."""
 
-def resolve_media(url, format_type='video'):
-    """
-    Roteador central que identifica o serviço correto (YouTube, Instagram ou outros)
-    e retorna o link direto de streaming ou tarefa assíncrona.
-    """
-    url_lower = url.lower()
+from __future__ import annotations
 
-    if 'instagram.com' in url_lower:
-        return resolve_instagram(url, format_type=format_type)
-    elif 'youtube.com' in url_lower or 'youtu.be' in url_lower:
-        return resolve_youtube(url, format_type=format_type)
-    else:
-        # Fallback universal para TikTok, Twitter, Facebook e outros
-        return resolve_youtube(url, format_type=format_type)
+from services.job_manager import get_job_manager
+from services.media_service import (
+    detect_platform,
+    extract_media_info,
+    get_system_capabilities,
+)
+from services.security import validate_media_url
 
-def check_media_status(run_id, platform='youtube', format_type='video'):
-    """
-    Consulta o status de tarefas assíncronas (como Apify para YouTube).
-    """
-    return check_youtube_apify_status(run_id, format_type=format_type)
+
+def inspect_media(url: str) -> dict:
+    clean_url = validate_media_url(url)
+    return extract_media_info(clean_url)
+
+
+def start_download_job(url: str, format_type: str = "video", quality: str = "720") -> dict:
+    clean_url = validate_media_url(url)
+    return get_job_manager().create_job(clean_url, format_type=format_type, quality=quality)
+
+
+def get_download_job(job_id: str) -> dict | None:
+    return get_job_manager().get_job(job_id)
+
+
+def get_download_file(job_id: str):
+    return get_job_manager().get_job_file(job_id)
+
+
+__all__ = [
+    "detect_platform",
+    "get_download_file",
+    "get_download_job",
+    "get_system_capabilities",
+    "inspect_media",
+    "start_download_job",
+]
