@@ -129,10 +129,12 @@ def test_build_format_selector_video_and_audio():
 
     mp3 = build_format_selector("audio", "720", ffmpeg_available=True)
     assert mp3["expected_ext"] == "mp3"
-    assert mp3["postprocessors"][0]["preferredcodec"] == "mp3"
+    assert mp3["convert_to_mp3"] is True
+    assert mp3["postprocessors"] == []
 
     m4a = build_format_selector("audio", "720", ffmpeg_available=False)
     assert m4a["expected_ext"] == "m4a"
+    assert m4a["convert_to_mp3"] is False
     assert m4a["postprocessors"] == []
 
 
@@ -306,3 +308,70 @@ def test_ytdlp_opts_youtube_headers_and_bgutil_toggle(monkeypatch):
 
     ig_opts = _build_ytdlp_opts(platform="instagram", strategy="default")
     assert "User-Agent" in ig_opts.get("http_headers", {})
+
+
+def test_youtube_candidate_strategies_with_and_without_cookies(monkeypatch):
+    from services.media_service import _candidate_strategies
+
+    reset_cookies_cache()
+    monkeypatch.delenv("YOUTUBE_COOKIES_B64", raising=False)
+    monkeypatch.delenv("YOUTUBE_COOKIES", raising=False)
+    no_cookies = _candidate_strategies("youtube")
+    assert no_cookies == ["default", "mweb", "tv_embedded", "android_vr"]
+
+    sample = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tTEST\t1\n"
+    monkeypatch.setenv("YOUTUBE_COOKIES_B64", base64.b64encode(sample.encode()).decode())
+    with_cookies = _candidate_strategies("youtube")
+    assert with_cookies[0] == "cookies"
+    assert "mweb_cookies" in with_cookies
+    reset_cookies_cache()
+
+
+def test_audio_mp3_progressive_fallback_on_dash_failure(tmp_path, monkeypatch):
+    from services import media_service
+
+    monkeypatch.setattr(media_service, "has_ffmpeg", lambda: True)
+    seen_formats = []
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=True):
+            seen_formats.append(self.opts["format"])
+            out_dir = Path(self.opts["outtmpl"]).parent
+            if len(seen_formats) == 1:
+                (out_dir / "media.m4a").write_bytes(b"BROKEN_DASH_M4A")
+            else:
+                (out_dir / "media.mp4").write_bytes(b"VALID_MUXED_MP4")
+            return {"title": "Reel Com Audio", "thumbnail": "", "duration": 15}
+
+    calls = []
+
+    def fake_convert(src: Path, dst: Path):
+        calls.append(src.name)
+        if src.suffix == ".m4a":
+            return False, "invalid data found when processing input"
+        dst.write_bytes(b"ID3_VALID_MP3_BYTES")
+        return True, ""
+
+    monkeypatch.setattr(media_service.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(media_service, "_convert_to_mp3", fake_convert)
+
+    result = media_service.download_media(
+        url="https://www.instagram.com/reel/DgkXfh6OfoZ/",
+        format_type="audio",
+        quality="720",
+        output_dir=tmp_path,
+    )
+    assert calls == ["media.m4a", "media.mp4"]
+    assert seen_formats[1] == "best[ext=mp4]/best"
+    assert result["extension"] == "mp3"
+    assert result["filename"] == "Reel Com Audio.mp3"
+    assert result["filepath"].read_bytes() == b"ID3_VALID_MP3_BYTES"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -128,21 +129,17 @@ def build_format_selector(format_type: str, quality: str, ffmpeg_available: Opti
     if fmt == "audio":
         if use_ffmpeg:
             return {
-                "format": "bestaudio/best",
-                "postprocessors": [
-                    {
-                        "key": "FFmpegExtractAudio",
-                        "preferredcodec": "mp3",
-                        "preferredquality": "192",
-                    }
-                ],
+                "format": "bestaudio[acodec!=none]/best[acodec!=none]/bestaudio/best",
+                "postprocessors": [],
+                "convert_to_mp3": True,
                 "merge_output_format": None,
                 "expected_ext": "mp3",
                 "quality_label": "MP3 192 kbps",
             }
         return {
-            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[acodec!=none]/bestaudio/best",
             "postprocessors": [],
+            "convert_to_mp3": False,
             "merge_output_format": None,
             "expected_ext": "m4a",
             "quality_label": "Áudio M4A",
@@ -151,6 +148,7 @@ def build_format_selector(format_type: str, quality: str, ffmpeg_available: Opti
     height = int(q)
     if use_ffmpeg:
         selector = (
+            f"bestvideo[height<={height}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
             f"bestvideo[height<={height}][ext=mp4]+bestaudio[ext=m4a]/"
             f"bestvideo[height<={height}]+bestaudio/"
             f"best[height<={height}][ext=mp4]/"
@@ -159,6 +157,7 @@ def build_format_selector(format_type: str, quality: str, ffmpeg_available: Opti
         return {
             "format": selector,
             "postprocessors": [],
+            "convert_to_mp3": False,
             "merge_output_format": "mp4",
             "expected_ext": "mp4",
             "quality_label": f"MP4 até {height}p",
@@ -167,6 +166,7 @@ def build_format_selector(format_type: str, quality: str, ffmpeg_available: Opti
     return {
         "format": f"best[height<={height}][ext=mp4]/best[height<={height}]/best",
         "postprocessors": [],
+        "convert_to_mp3": False,
         "merge_output_format": None,
         "expected_ext": "mp4",
         "quality_label": f"MP4 até {height}p",
@@ -241,14 +241,18 @@ def _build_ytdlp_opts(
             extractor_args["youtubepot-bgutilhttp"] = {"base_url": [bgutil_url]}
 
         yt_cookies = prepare_cookies_file("youtube")
-        use_cookies_first = os.environ.get("USE_COOKIES_FIRST", "0").strip() == "1"
 
-        if strategy == "default":
-            if yt_cookies and use_cookies_first:
-                opts["cookiefile"] = yt_cookies
-        elif strategy == "cookies":
+        if strategy == "cookies":
             if yt_cookies:
                 opts["cookiefile"] = yt_cookies
+        elif strategy == "mweb_cookies":
+            extractor_args["youtube"] = {"player_client": ["mweb"]}
+            if yt_cookies:
+                opts["cookiefile"] = yt_cookies
+        elif strategy == "mweb":
+            extractor_args["youtube"] = {"player_client": ["mweb"]}
+        elif strategy == "tv_embedded":
+            extractor_args["youtube"] = {"player_client": ["tv_embedded", "web_embedded"]}
         elif strategy == "android_vr":
             extractor_args["youtube"] = {"player_client": ["android_vr"]}
             if yt_cookies:
@@ -267,9 +271,14 @@ def _build_ytdlp_opts(
 
 def _candidate_strategies(platform: str) -> list[str]:
     if platform == "youtube":
-        strategies = ["default"]
-        if prepare_cookies_file("youtube") and os.environ.get("USE_COOKIES_FIRST", "0").strip() != "1":
-            strategies.append("cookies")
+        has_cookies = bool(prepare_cookies_file("youtube"))
+        use_cookies_first = os.environ.get("USE_COOKIES_FIRST", "1").strip() != "0"
+        strategies: list[str] = []
+        if has_cookies and use_cookies_first:
+            strategies.extend(["cookies", "mweb_cookies"])
+        strategies.extend(["default", "mweb", "tv_embedded"])
+        if has_cookies and not use_cookies_first:
+            strategies.extend(["cookies", "mweb_cookies"])
         strategies.append("android_vr")
         return strategies
     return ["default"]
@@ -361,6 +370,43 @@ def _find_downloaded_file(output_dir: Path) -> Optional[Path]:
     # Prefer final muxed/converted media extensions if multiple files exist
     candidates.sort(key=lambda p: (p.suffix.lower() in {".mp4", ".mp3", ".m4a", ".mkv", ".webm"}, p.stat().st_size), reverse=True)
     return candidates[0]
+
+
+def _convert_to_mp3(source_file: Path, target_file: Path) -> tuple[bool, str]:
+    """Convert any downloaded audio/video container to 192 kbps MP3 directly with FFmpeg.
+
+    Bypasses yt-dlp's ffprobe-based FFmpegExtractAudioPP, which fails on certain DASH/CMAF
+    audio containers (e.g., Instagram Reels).
+    """
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(source_file),
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        str(target_file),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    except Exception as exc:
+        return False, str(exc)
+
+    if proc.returncode == 0 and target_file.exists() and target_file.stat().st_size > 0:
+        return True, ""
+
+    if target_file.exists():
+        try:
+            target_file.unlink()
+        except OSError:
+            pass
+    return False, (proc.stderr or proc.stdout or f"ffmpeg exit code {proc.returncode}").strip()
 
 
 def _try_cobalt_fallback(
@@ -602,6 +648,71 @@ def download_media(
             final_file = _find_downloaded_file(output_dir)
             if not final_file:
                 raise RuntimeError("O arquivo final não foi encontrado após o download.")
+
+            if format_spec.get("convert_to_mp3") and final_file.suffix.lower() != ".mp3":
+                _emit(
+                    {
+                        "status": "processing",
+                        "progress": 97,
+                        "stage": "Convertendo áudio para MP3...",
+                    },
+                    force=True,
+                )
+                mp3_target = output_dir / "audio_final.mp3"
+                ok, ff_err = _convert_to_mp3(final_file, mp3_target)
+
+                if not ok:
+                    # Fallback: download progressive muxed MP4 (e.g. Instagram DASH audio failure) and extract MP3
+                    _emit(
+                        {
+                            "status": "processing",
+                            "progress": 90,
+                            "stage": "Extraindo áudio a partir do vídeo completo...",
+                        },
+                        force=True,
+                    )
+                    for leftover in output_dir.iterdir():
+                        if leftover.is_file():
+                            try:
+                                leftover.unlink()
+                            except OSError:
+                                pass
+
+                    fallback_spec = {
+                        "format": "best[ext=mp4]/best",
+                        "postprocessors": [],
+                        "merge_output_format": None,
+                    }
+                    fb_opts = _build_ytdlp_opts(
+                        platform=platform,
+                        strategy=strategy,
+                        output_template=output_template,
+                        format_spec=fallback_spec,
+                        progress_hooks=[_progress_hook],
+                    )
+                    with yt_dlp.YoutubeDL(fb_opts) as ydl_fb:
+                        ydl_fb.extract_info(url, download=True)
+
+                    fb_file = _find_downloaded_file(output_dir)
+                    if not fb_file:
+                        raise RuntimeError("Não foi possível baixar o arquivo alternativo para extração de áudio.")
+
+                    ok, ff_err = _convert_to_mp3(fb_file, mp3_target)
+                    if not ok:
+                        err_lower = ff_err.lower()
+                        if "does not contain any stream" in err_lower or "matches no streams" in err_lower:
+                            raise ValueError(
+                                "Este vídeo não possui faixa de áudio para converter em MP3. Tente baixar como Vídeo (MP4)."
+                            )
+                        raise RuntimeError(f"Falha ao converter áudio para MP3: {ff_err[:180]}")
+
+                    final_file = fb_file
+
+                try:
+                    final_file.unlink()
+                except OSError:
+                    pass
+                final_file = mp3_target
 
             ext = final_file.suffix.lstrip(".") or format_spec["expected_ext"]
             safe_name = sanitize_filename(title, ext)
